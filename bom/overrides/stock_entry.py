@@ -51,6 +51,39 @@ class CustomStockEntry(StockEntry):
 
         return mapping
 
+    # ---------------------------------------------------------
+    # Continuous Material Consumption mode
+    # This implementation uses ONLY the "Allow Continuous
+    # Material Consumption" setting (material_consumption).
+    # ---------------------------------------------------------
+
+    def is_continuous_material_consumption_enabled(self):
+        return bool(
+            cint(
+                frappe.db.get_single_value(
+                    "Manufacturing Settings",
+                    "material_consumption"
+                )
+            )
+        )
+
+    def get_submitted_material_consumption_entries(self):
+        if not self.work_order:
+            return []
+
+        return frappe.get_all(
+            "Stock Entry",
+            filters={
+                "work_order": self.work_order,
+                "purpose": "Material Consumption for Manufacture",
+                "docstatus": 1,
+            },
+            pluck="name",
+        )
+
+    def has_submitted_material_consumption_entry(self):
+        return bool(self.get_submitted_material_consumption_entries())
+
     def has_fg_link_field(self):
         return frappe.db.has_column(
             "Stock Entry Detail",
@@ -476,6 +509,35 @@ class CustomStockEntry(StockEntry):
 
         selected_quantities = self.get_selected_fg_quantities()
 
+        # The single Manufacturing Settings checkbox controls the workflow:
+        # Checked: consume RM in separate Material Consumption entries.
+        # Unchecked: consume RM directly in the Manufacture entry.
+        continuous_consumption = (
+            self.is_continuous_material_consumption_enabled()
+        )
+        submitted_consumption_entries = (
+            self.get_submitted_material_consumption_entries()
+        )
+
+        if continuous_consumption and not submitted_consumption_entries:
+            frappe.throw(
+                _(
+                    "Allow Continuous Material Consumption is enabled. "
+                    "Please submit a Material Consumption for Manufacture "
+                    "Stock Entry for this Work Order before clicking Finish."
+                )
+            )
+
+        if not continuous_consumption and submitted_consumption_entries:
+            frappe.throw(
+                _(
+                    "This Work Order already has submitted Material Consumption "
+                    "entries ({0}). Do not switch to direct RM consumption, "
+                    "because it may consume the same Raw Materials twice. "
+                    "Continue using the continuous consumption workflow."
+                ).format(", ".join(submitted_consumption_entries))
+            )
+
         for fg_row in wo.get("custom_finished_goods"):
 
             actual_produced = self.get_actual_fg_produced_qty(fg_row)
@@ -524,97 +586,101 @@ class CustomStockEntry(StockEntry):
                 "mapping": fg_mapping,
             })
 
-            # Calculate RM quantities using this FG's own mapping.
-            for rm in fg_mapping.get("raw_materials", []):
+            # In continuous-consumption mode, RM quantities are already
+            # consumed through Material Consumption for Manufacture entries.
+            if not continuous_consumption:
+                # Calculate RM quantities using this FG's own mapping.
+                for rm in fg_mapping.get("raw_materials", []):
 
-                if not cint(rm.get("include_item_in_manufacturing", 1)):
-                    continue
+                    if not cint(rm.get("include_item_in_manufacturing", 1)):
+                        continue
 
-                if cint(rm.get("sourced_by_supplier")):
-                    # Standard subcontracting handles this material.
-                    continue
+                    if cint(rm.get("sourced_by_supplier")):
+                        # Standard subcontracting handles this material.
+                        continue
 
-                item_code = rm.get("item_code")
-                stock_uom = rm.get("stock_uom")
+                    item_code = rm.get("item_code")
+                    stock_uom = rm.get("stock_uom")
 
-                conversion_factor = (
-                    flt(rm.get("conversion_factor")) or 1
-                )
-
-                required_stock_qty = (
-                    flt(rm.get("consumption_per_fg"))
-                    * production_qty
-                    * conversion_factor
-                )
-
-                if required_stock_qty <= 0:
-                    continue
-
-                if wo.skip_transfer and not wo.from_wip_warehouse:
-                    source_warehouse = (
-                        rm.get("source_warehouse")
-                        or wo.source_warehouse
-                    )
-                else:
-                    source_warehouse = wo.wip_warehouse
-
-                if not source_warehouse:
-                    frappe.throw(
-                        _("Source Warehouse is missing for {0}.")
-                        .format(item_code)
+                    conversion_factor = (
+                        flt(rm.get("conversion_factor")) or 1
                     )
 
-                key = (
-                    item_code,
-                    source_warehouse,
-                    stock_uom,
-                )
+                    required_stock_qty = (
+                        flt(rm.get("consumption_per_fg"))
+                        * production_qty
+                        * conversion_factor
+                    )
 
-                rm_totals[key] += required_stock_qty
+                    if required_stock_qty <= 0:
+                        continue
 
-                if key not in rm_details:
-                    rm_details[key] = {
-                        "item_code": item_code,
-                        "item_name": rm.get("item_name"),
-                        "description": rm.get("description"),
-                        "stock_uom": stock_uom,
-                        "source_warehouse": source_warehouse,
-                    }
+                    if wo.skip_transfer and not wo.from_wip_warehouse:
+                        source_warehouse = (
+                            rm.get("source_warehouse")
+                            or wo.source_warehouse
+                        )
+                    else:
+                        source_warehouse = wo.wip_warehouse
 
+                    if not source_warehouse:
+                        frappe.throw(
+                            _("Source Warehouse is missing for {0}.")
+                            .format(item_code)
+                        )
+
+                    key = (
+                        item_code,
+                        source_warehouse,
+                        stock_uom,
+                    )
+
+                    rm_totals[key] += required_stock_qty
+
+                    if key not in rm_details:
+                        rm_details[key] = {
+                            "item_code": item_code,
+                            "item_name": rm.get("item_name"),
+                            "description": rm.get("description"),
+                            "stock_uom": stock_uom,
+                            "source_warehouse": source_warehouse,
+                        }
         if not finished_goods:
             frappe.throw(
                 _("There are no pending Finished Goods in this Work Order.")
             )
 
-        # Add combined Raw Material consumption rows.
-        for index, (key, required_qty) in enumerate(rm_totals.items()):
+        # Add RM rows only when continuous consumption is unchecked.
+        if not continuous_consumption:
+            # Add combined Raw Material consumption rows.
+            for index, (key, required_qty) in enumerate(rm_totals.items()):
 
-            details = rm_details[key]
-            item_code = details["item_code"]
+                details = rm_details[key]
+                item_code = details["item_code"]
 
-            item_defaults = get_item_defaults(
-                item_code,
-                self.company
-            )
+                item_defaults = get_item_defaults(
+                    item_code,
+                    self.company
+                )
 
-            args = {
-                "item_code": item_code,
-                "item_name": details["item_name"],
-                "description": details["description"],
-                "qty": required_qty,
-                "uom": details["stock_uom"],
-                "stock_uom": details["stock_uom"],
-                "conversion_factor": 1,
-                "from_warehouse": details["source_warehouse"],
-                "to_warehouse": "",
-                "expense_account": item_defaults.get("expense_account"),
-                "cost_center": item_defaults.get("buying_cost_center"),
-            }
+                args = {
+                    "item_code": item_code,
+                    "item_name": details["item_name"],
+                    "description": details["description"],
+                    "qty": required_qty,
+                    "uom": details["stock_uom"],
+                    "stock_uom": details["stock_uom"],
+                    "conversion_factor": 1,
+                    "from_warehouse": details["source_warehouse"],
+                    "to_warehouse": "",
+                    "expense_account": item_defaults.get("expense_account"),
+                    "cost_center": item_defaults.get("buying_cost_center"),
+                }
 
-            self.append_standard_stock_item(
-                f"RM-CONSUME-{index}-{item_code}",
-                args
-            )
+                self.append_standard_stock_item(
+                    f"RM-CONSUME-{index}-{item_code}",
+                    args
+                )
 
         # Add all Finished Goods as separate output rows.
         for index, fg_data in enumerate(finished_goods):
@@ -860,6 +926,127 @@ class CustomStockEntry(StockEntry):
         return super().validate_fg_completed_qty()
 
     # ---------------------------------------------------------
+    # Continuous-consumption costing for combined Work Orders
+    # Uses the same single "Allow Continuous Material Consumption"
+    # checkbox. It does not depend on the separate costing checkbox.
+    # ---------------------------------------------------------
+
+    def has_consumption_basis(self):
+        if (
+            self.is_combined_production()
+            and self.purpose == "Manufacture"
+            and self.is_continuous_material_consumption_enabled()
+            and self.has_submitted_material_consumption_entry()
+        ):
+            # The actual cost basis exists in submitted consumption entries,
+            # including when their total valuation is zero.
+            return True
+
+        return super().has_consumption_basis()
+
+    def get_basic_rate_for_manufactured_item(
+        self,
+        finished_item_qty,
+        outgoing_items_cost=0,
+        has_consumption_basis=False,
+    ):
+        if not (
+            self.is_combined_production()
+            and self.purpose == "Manufacture"
+            and self.is_continuous_material_consumption_enabled()
+        ):
+            return super().get_basic_rate_for_manufactured_item(
+                finished_item_qty,
+                outgoing_items_cost,
+                has_consumption_basis,
+            )
+
+        consumption_entries = self.get_submitted_material_consumption_entries()
+
+        if not consumption_entries:
+            frappe.throw(
+                _(
+                    "Allow Continuous Material Consumption is enabled. "
+                    "Submit a Material Consumption for Manufacture entry "
+                    "before creating the Manufacture entry."
+                )
+            )
+
+        # This mode creates one combined Manufacture entry for the Work Order.
+        existing_manufacture = frappe.db.exists(
+            "Stock Entry",
+            {
+                "docstatus": 1,
+                "work_order": self.work_order,
+                "purpose": "Manufacture",
+                "name": ("!=", self.name or ""),
+            },
+        )
+
+        if existing_manufacture:
+            frappe.throw(
+                _(
+                    "A submitted Manufacture entry ({0}) already exists for "
+                    "this Work Order. Continuous-consumption mode allows one "
+                    "combined Manufacture entry."
+                ).format(existing_manufacture)
+            )
+
+        # Do not allow RM rows to be consumed again in the Manufacture entry.
+        for row in self.items:
+            if (
+                row.s_warehouse
+                and not row.is_finished_item
+                and not row.is_scrap_item
+            ):
+                frappe.throw(
+                    _(
+                        "Row {0}: Allow Continuous Material Consumption is "
+                        "enabled. Raw Materials must be consumed through "
+                        "Material Consumption for Manufacture, not through "
+                        "the Manufacture entry."
+                    ).format(row.idx)
+                )
+
+        # Calculate value from submitted Material Consumption entries.
+        # This uses the single continuous-consumption checkbox as requested.
+        consumed_cost = frappe.db.sql(
+            """
+            SELECT COALESCE(
+                SUM(sed.valuation_rate * sed.transfer_qty),
+                0
+            )
+            FROM `tabStock Entry Detail` sed
+            INNER JOIN `tabStock Entry` se
+                ON se.name = sed.parent
+            WHERE
+                se.work_order = %s
+                AND se.purpose = 'Material Consumption for Manufacture'
+                AND se.docstatus = 1
+            """,
+            (self.work_order,),
+        )[0][0]
+
+        scrap_items_cost = sum(
+            flt(row.basic_amount)
+            for row in self.items
+            if row.is_scrap_item
+        )
+
+        _manual_qty, manual_cost = self.get_manually_rated_finished_items()
+
+        cost_left = flt(consumed_cost) - scrap_items_cost - flt(manual_cost)
+
+        if self.flags.via_repost:
+            cost_left = max(cost_left, 0)
+
+        return (
+            flt(cost_left / finished_item_qty)
+            if finished_item_qty
+            else 0.0
+        )
+
+    # ---------------------------------------------------------
     # Validate actual RM consumption against FG-wise mapping
     # ---------------------------------------------------------
 
@@ -872,6 +1059,28 @@ class CustomStockEntry(StockEntry):
                 return
 
             return super().validate_component_and_quantities()
+
+        if self.is_continuous_material_consumption_enabled():
+            if not self.has_submitted_material_consumption_entry():
+                frappe.throw(
+                    _(
+                        "Allow Continuous Material Consumption is enabled. "
+                        "A submitted Material Consumption for Manufacture "
+                        "entry is required before manufacturing."
+                    )
+                )
+
+            # Raw Materials have already been consumed in separate entries.
+            return
+
+        if self.has_submitted_material_consumption_entry():
+            frappe.throw(
+                _(
+                    "Submitted Material Consumption entries already exist "
+                    "for this Work Order. Direct RM consumption in Manufacture "
+                    "is blocked to prevent duplicate consumption."
+                )
+            )
 
         wo = self.get_combined_work_order()
         mapping = self.get_production_mapping()
