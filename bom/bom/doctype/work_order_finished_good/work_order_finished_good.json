@@ -1,0 +1,59 @@
+{
+ "actions": [],
+ "allow_rename": 1,
+ "creation": "2026-11-28 14:27:43.160429",
+ "doctype": "DocType",
+ "editable_grid": 1,
+ "engine": "InnoDB",
+ "field_order": [
+  "finished_item",
+  "model_number",
+  "quantity",
+  "produced_quantity",
+  "target_warehouse"
+ ],
+ "fields": [
+  {
+   "fieldname": "finished_item",
+   "fieldtype": "Link",
+   "label": "Finished Item",
+   "options": "Item"
+  },
+  {
+   "fieldname": "model_number",
+   "fieldtype": "Small Text",
+   "label": "Model Number"
+  },
+  {
+   "fieldname": "quantity",
+   "fieldtype": "Float",
+   "label": "Quantity"
+  },
+  {
+   "fieldname": "produced_quantity",
+   "fieldtype": "Float",
+   "label": "Produced Quantity"
+  },
+  {
+   "fieldname": "target_warehouse",
+   "fieldtype": "Link",
+   "label": "Target Warehouse",
+   "options": "Warehouse"
+  }
+ ],
+ "grid_page_length": 50,
+ "index_web_pages_for_search": 1,
+ "istable": 1,
+ "links": [],
+ "modified": "2026-11-28 14:34:24.132687",
+ "modified_by": "Administrator",
+ "module": "BOM",
+ "name": "Work Order Finished Good",
+ "owner": "Administrator",
+ "permissions": [],
+ "row_format": "Dynamic",
+ "rows_threshold_for_grid_search": 20,
+ "sort_field": "modified",
+ "sort_order": "DESC",
+ "states": []
+}

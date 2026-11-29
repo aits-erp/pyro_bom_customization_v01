@@ -6,30 +6,54 @@ app_description = "Custom BOM and Order-Based Manufacturing"
 app_email = "umer@aitsind.com"
 app_license = "mit"
 
-# Custom BOM JavaScript
+
+# ============================================================
+# JavaScript
+# ============================================================
+
 doctype_js = {
-    "BOM": "public/js/bom.js"
+    "BOM": "public/js/bom.js",
+    "Work Order": "public/js/work_order.js",
 }
 
-# Override BOM Controller
+
+# ============================================================
+# Python Overrides
+# ============================================================
+
 override_doctype_class = {
-    "BOM": "bom.overrides.bom.CustomBOM"
+    "BOM": "bom.overrides.bom.CustomBOM",
+    "Work Order": "bom.overrides.work_order.CustomWorkOrder",
+    "Stock Entry": "bom.overrides.stock_entry.CustomStockEntry",
 }
 
+
+# ============================================================
 # Fixtures
+# ============================================================
+
 fixtures = [
     {
         "dt": "Custom Field",
         "filters": [
-            ["dt", "in", ["BOM", "Work Order"]]
-        ]
+            [
+                "dt",
+                "in",
+                [
+                    "BOM",
+                    "Work Order",
+                    "Work Order Finished Good",
+                    "Stock Entry Detail",
+                ],
+            ]
+        ],
     },
     {
         "dt": "Property Setter",
         "filters": [
             ["doc_type", "=", "BOM"],
             ["field_name", "=", "item"],
-            ["property", "=", "reqd"]
-        ]
-    }
+            ["property", "=", "reqd"],
+        ],
+    },
 ]
