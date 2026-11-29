@@ -84,6 +84,30 @@ class CustomStockEntry(StockEntry):
     def has_submitted_material_consumption_entry(self):
         return bool(self.get_submitted_material_consumption_entries())
 
+    def get_manually_rated_finished_items(self):
+        """Return manually rated finished-good quantity and value.
+
+        ERPNext 15.108.x does not provide this helper on StockEntry, while
+        later versions do. Define it here so the custom costing override
+        works on the user's installed ERPNext version.
+        """
+        rows = [
+            row
+            for row in self.get("items")
+            if row.is_finished_item
+            and row.t_warehouse
+            and not row.s_warehouse
+            and cint(row.get("set_basic_rate_manually"))
+        ]
+
+        manual_qty = sum(flt(row.transfer_qty) for row in rows)
+        manual_cost = sum(
+            flt(row.transfer_qty) * flt(row.basic_rate)
+            for row in rows
+        )
+
+        return manual_qty, manual_cost
+
     def has_fg_link_field(self):
         return frappe.db.has_column(
             "Stock Entry Detail",
@@ -942,7 +966,9 @@ class CustomStockEntry(StockEntry):
             # including when their total valuation is zero.
             return True
 
-        return super().has_consumption_basis()
+        # ERPNext 15.108.3 has no parent has_consumption_basis() method.
+        # A source-warehouse row is the native consumption basis in that version.
+        return any(row.s_warehouse for row in self.get("items"))
 
     def get_basic_rate_for_manufactured_item(
         self,
@@ -955,10 +981,10 @@ class CustomStockEntry(StockEntry):
             and self.purpose == "Manufacture"
             and self.is_continuous_material_consumption_enabled()
         ):
+            # ERPNext 15.108.3 parent signature accepts only two arguments.
             return super().get_basic_rate_for_manufactured_item(
                 finished_item_qty,
                 outgoing_items_cost,
-                has_consumption_basis,
             )
 
         consumption_entries = self.get_submitted_material_consumption_entries()
