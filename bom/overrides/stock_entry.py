@@ -227,12 +227,12 @@ class CustomStockEntry(StockEntry):
             self.load_combined_material_transfer_items()
 
         elif self.purpose == "Manufacture":
-            # Set a compatibility quantity for the primary FG.
+            # Set a compatibility quantity from pending Finished Goods in the Work Order UOM.
             self.fg_completed_qty = self.get_primary_fg_pending_qty()
 
             if self.fg_completed_qty <= 0:
                 frappe.throw(
-                    _("The primary Finished Good has no pending production quantity.")
+                    _("There are no pending Finished Goods available for manufacturing.")
                 )
 
             self.load_combined_manufacture_items()
@@ -327,37 +327,70 @@ class CustomStockEntry(StockEntry):
     # ---------------------------------------------------------
 
     def get_primary_fg_pending_qty(self):
+        """Return a compatibility quantity from pending FG rows.
+
+        Work Order has one standard quantity field. For Finished Goods using
+        the Work Order Stock UOM, use their combined pending quantity. If none
+        match (mixed-UOM, no-operation case), use the first pending FG quantity
+        without adding unlike UOMs.
+        """
         wo = self.get_combined_work_order()
-        pending_qty = 0
+        pending_rows = []
 
         for fg in wo.get("custom_finished_goods"):
-            if fg.finished_item != wo.production_item:
+            actual_produced = self.get_actual_fg_produced_qty(fg)
+            pending_qty = max(0, flt(fg.quantity) - actual_produced)
+            if pending_qty <= 0:
                 continue
 
-            actual_produced = self.get_actual_fg_produced_qty(fg)
-
-            pending_qty += max(
-                0,
-                flt(fg.quantity) - actual_produced
+            fg_stock_uom = frappe.db.get_value(
+                "Item", fg.finished_item, "stock_uom"
             )
+            pending_rows.append((fg_stock_uom, pending_qty))
 
-        return pending_qty
+        if not pending_rows:
+            return 0
+
+        compatible_pending = [
+            qty for stock_uom, qty in pending_rows
+            if stock_uom == wo.stock_uom
+        ]
+
+        if compatible_pending:
+            return sum(compatible_pending)
+
+        # Do not sum quantities that use different Stock UOMs.
+        return pending_rows[0][1]
 
     def get_primary_fg_entry_qty(self):
+        """Return a compatibility For Quantity for this combined entry.
+
+        Sum finished rows only when they share the Work Order Stock UOM.
+        This allows a non-primary FG to be manufactured independently while
+        keeping ERPNext's one scalar fg_completed_qty field populated.
+        """
         wo = self.get_combined_work_order()
+        finished_rows = [row for row in self.items if row.is_finished_item]
 
-        qty = 0
+        if not finished_rows:
+            return 0
 
-        for row in self.items:
-            if not row.is_finished_item:
-                continue
+        compatible_qty = 0
+        for row in finished_rows:
+            fg_row = self.get_fg_row_for_stock_item(row)
+            fg_stock_uom = frappe.db.get_value(
+                "Item", fg_row.finished_item, "stock_uom"
+            )
 
-            fg = self.get_fg_row_for_stock_item(row)
+            if fg_stock_uom == wo.stock_uom:
+                compatible_qty += flt(row.transfer_qty)
 
-            if fg.finished_item == wo.production_item:
-                qty += flt(row.transfer_qty)
+        if compatible_qty > 0:
+            return compatible_qty
 
-        return qty
+        # Mixed-UOM compatibility fallback: a scalar cannot represent a sum
+        # of unlike units, so use the first output row only.
+        return flt(finished_rows[0].transfer_qty)
 
     # ---------------------------------------------------------
     # Supplier-sourced RM identification
@@ -744,16 +777,15 @@ class CustomStockEntry(StockEntry):
             if se_row and self.has_fg_link_field():
                 se_row.set(FG_LINK_FIELD, fg_row.name)
 
-        # ERPNext requires one scalar For Quantity.
-        # We use the primary FG quantity for standard Work Order compatibility.
+        # ERPNext requires one scalar For Quantity. Use the selected FG quantity
+        # in the Work Order UOM; do not require the primary FG row.
         self.fg_completed_qty = self.get_primary_fg_entry_qty()
 
         if self.fg_completed_qty <= 0:
             frappe.throw(
                 _(
-                    "The primary Finished Good must be included in every "
-                    "combined Manufacture Stock Entry. ERPNext v15 requires "
-                    "one For Quantity on the Stock Entry."
+                    "At least one Finished Good quantity is required for this "
+                    "combined Manufacture Stock Entry."
                 )
             )
 
@@ -925,7 +957,7 @@ class CustomStockEntry(StockEntry):
                 )
 
     # ---------------------------------------------------------
-    # Maintain ERPNext's scalar For Quantity using primary FG
+    # Maintain ERPNext's scalar compatibility For Quantity
     # ---------------------------------------------------------
 
     def validate_fg_completed_qty(self):
@@ -942,7 +974,7 @@ class CustomStockEntry(StockEntry):
 
             if self.fg_completed_qty <= 0:
                 frappe.throw(
-                    _("For Quantity must contain the primary Finished Good quantity.")
+                    _("For Quantity must be greater than zero for this combined Manufacture entry.")
                 )
 
             return

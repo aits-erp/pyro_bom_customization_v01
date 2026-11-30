@@ -360,10 +360,37 @@ def create_production_work_orders(bom_no, production_data):
     if not combined_rm:
         frappe.throw(_("No Raw Material quantities were calculated."))
 
-       # Use the Custom Production BOM directly.
-    # Do not require a separate Default BOM for the Finished Good.
-
+    # Use the Custom Production BOM directly.
+    # Do not require separate Default BOMs for individual Finished Goods.
     primary_fg = finished_goods[0]
+
+    # ERPNext Work Order has one compatibility Production Item and one Qty.
+    # The custom_finished_goods child table remains the source of truth.
+    # When all selected FGs use the same Stock UOM, the Work Order Qty is
+    # their combined quantity so standard Operations and Job Cards are planned
+    # for the total production run.
+    stock_uoms = {fg["stock_uom"] for fg in finished_goods}
+
+    if len(stock_uoms) == 1:
+        work_order_qty = sum(
+            flt(fg["quantity"])
+            for fg in finished_goods
+        )
+    else:
+        # A single ERPNext Work Order/Job Card quantity cannot add unlike UOMs.
+        # Keep the first FG as the standard compatibility quantity. If this BOM
+        # has operations, reject a mixed-UOM group rather than create incorrect
+        # Job Card quantities.
+        if master_bom.get("operations"):
+            frappe.throw(
+                _(
+                    "This Custom Production BOM has Operations, but the selected "
+                    "Finished Goods use different Stock UOMs. ERPNext v15 uses "
+                    "one quantity and UOM for standard Job Cards. Select Finished "
+                    "Goods with the same Stock UOM for this Work Order."
+                )
+            )
+        work_order_qty = flt(primary_fg["quantity"])
 
     item_details = get_item_details(
         primary_fg["finished_item"],
@@ -377,23 +404,17 @@ def create_production_work_orders(bom_no, production_data):
         )
 
     wo_doc = frappe.new_doc("Work Order")
-
-    wo_doc.production_item = primary_fg["finished_item"]
-    wo_doc.company = so.company
-
-    # Fetch standard Item details without looking for a Default BOM.
     wo_doc.update(item_details)
 
-    # Directly link the Custom Production BOM.
-    wo_doc.bom_no = master_bom.name
-    wo_doc.use_multi_level_bom = 0
-    wo_doc.bom_no = master_bom.name
+    # Compatibility fields required by standard ERPNext v15.
     wo_doc.production_item = primary_fg["finished_item"]
-    wo_doc.qty = primary_fg["quantity"]
     wo_doc.stock_uom = primary_fg["stock_uom"]
+    wo_doc.qty = work_order_qty
     wo_doc.company = so.company
     wo_doc.project = master_bom.project or so.project
     wo_doc.fg_warehouse = primary_fg["target_warehouse"]
+    wo_doc.bom_no = master_bom.name
+    wo_doc.use_multi_level_bom = 0
 
     wo_doc.sales_order = so.name
     wo_doc.sales_order_item = primary_fg["sales_order_item"]
@@ -402,9 +423,7 @@ def create_production_work_orders(bom_no, production_data):
         wo_doc.custom_so_item = primary_fg["sales_order_item"]
 
     wo_doc.custom_source_production_bom = master_bom.name
-    wo_doc.transfer_material_against = (
-        master_bom.transfer_material_against
-    )
+    wo_doc.transfer_material_against = master_bom.transfer_material_against
     wo_doc.allow_alternative_item = cint(
         master_bom.allow_alternative_item
     )
@@ -434,6 +453,7 @@ def create_production_work_orders(bom_no, production_data):
     wo_doc.custom_fg_raw_material_mapping = json.dumps(mapping)
 
     # Reuse standard ERPNext BOM Operation -> Work Order Operation mapping.
+    # Operations/Job Cards will use the combined Work Order Qty above.
     wo_doc.set_work_order_operations()
 
     # Populate standard Work Order Item rows from the combined RM quantities.
@@ -445,6 +465,8 @@ def create_production_work_orders(bom_no, production_data):
     return {
         "message": _("One combined draft Work Order was created successfully."),
         "work_order": wo_doc.name,
+        "work_order_qty": wo_doc.qty,
+        "work_order_stock_uom": wo_doc.stock_uom,
         "finished_goods_count": len(finished_goods),
         "finished_goods": [
             {
@@ -458,6 +480,7 @@ def create_production_work_orders(bom_no, production_data):
         ],
         "raw_material_count": len(combined_rm),
     }
+
 
 def _get_actual_fg_produced_qty(work_order, fg_row):
     """Calculate actual output from submitted Manufacture Stock Entries."""
@@ -597,7 +620,8 @@ def make_combined_manufacture_stock_entry(work_order, production_data):
     }
 
     selected_quantities = {}
-    primary_qty = 0.0
+    selected_fg_uoms = set()
+    selected_compatibility_qty = 0.0
 
     for entry in production_data:
 
@@ -638,17 +662,21 @@ def make_combined_manufacture_stock_entry(work_order, production_data):
             )
 
         selected_quantities[fg_name] = qty
+        fg_stock_uom = frappe.db.get_value("Item", fg.finished_item, "stock_uom")
+        selected_fg_uoms.add(fg_stock_uom)
 
-        if fg.finished_item == wo.production_item:
-            primary_qty += qty
-
-    if primary_qty <= 0:
+    # Work Order/Stock Entry has one standard scalar For Quantity.
+    # Never add quantities from different Stock UOMs.
+    if len(selected_fg_uoms) > 1:
         frappe.throw(
             _(
-                "The primary Finished Good must be selected for this "
-                "ERPNext v15 compatibility implementation."
+                "Please create separate Manufacture entries for Finished Goods "
+                "with different Stock UOMs. ERPNext v15 has one For Quantity "
+                "field per Stock Entry."
             )
         )
+
+    selected_compatibility_qty = sum(selected_quantities.values())
 
     if not wo.skip_transfer:
         if flt(wo.material_transferred_for_manufacturing) <= 0:
@@ -673,9 +701,9 @@ def make_combined_manufacture_stock_entry(work_order, production_data):
     stock_entry.bom_no = wo.bom_no
     stock_entry.use_multi_level_bom = wo.use_multi_level_bom
 
-    # ERPNext compatibility field: primary FG quantity only.
-    # It is NOT the sum of quantities with different UOMs.
-    stock_entry.fg_completed_qty = primary_qty
+    # ERPNext compatibility field: total selected quantity, only after
+    # confirming all selected Finished Goods share the same Stock UOM.
+    stock_entry.fg_completed_qty = selected_compatibility_qty
 
     stock_entry.from_warehouse = from_warehouse
     stock_entry.to_warehouse = wo.fg_warehouse
