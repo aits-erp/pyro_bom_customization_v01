@@ -14,45 +14,47 @@ from erpnext.manufacturing.doctype.work_order.work_order import (
 class CustomWorkOrder(WorkOrder):
 
     def validate(self):
-        # Preserve standard ERPNext validation for normal Work Orders.
-        if not self.get("custom_source_production_bom"):
-            return super().validate()
+    # Preserve standard ERPNext validation for normal Work Orders.
+    if not self.get("custom_source_production_bom"):
+        return super().validate()
 
-        # Custom Production BOM has no single FG Item.
-        self.validate_production_item()
-        self.validate_sales_order()
-        self.set_default_warehouse()
-        self.validate_warehouse_belongs_to_company()
-        self.check_wip_warehouse_skip()
-        self.calculate_operating_cost()
-        self.validate_qty()
-        self.validate_transfer_against()
-        self.validate_operation_time()
+    # Custom Production BOM validation
+    self.validate_sales_order()
+    self.set_default_warehouse()
+    self.validate_warehouse_belongs_to_company()
+    self.check_wip_warehouse_skip()
 
-        self.status = self.get_status()
+    self.reset_use_multi_level_bom()
+    self.calculate_operating_cost()
 
-        self.validate_workstation_type()
-        self.reset_use_multi_level_bom()
+    self.validate_qty()
+    self.validate_dates()
+    self.validate_transfer_against()
+    self.validate_operations()
 
-        if self.source_warehouse:
-            self.set_warehouses()
+    self.status = self.get_status()
 
-        validate_uom_is_integer(
-            self, "stock_uom", ["required_qty"]
+    self.validate_workstation_type()
+
+    if self.source_warehouse:
+        self.set_warehouses()
+
+    validate_uom_is_integer(
+        self, "stock_uom", ["required_qty"]
+    )
+
+    if (
+        not len(self.get("required_items"))
+        or not frappe.db.get_single_value(
+            "Manufacturing Settings",
+            "allow_editing_of_items_and_quantities_in_work_order"
+        )
+    ):
+        self.set_required_items(
+            reset_only_qty=bool(len(self.get("required_items")))
         )
 
-        if (
-            not len(self.get("required_items"))
-            or not frappe.db.get_single_value(
-                "Manufacturing Settings",
-                "allow_editing_of_items_and_quantities_in_work_order"
-            )
-        ):
-            self.set_required_items(
-                reset_only_qty=bool(len(self.get("required_items")))
-            )
-
-        self.validate_operations_sequence()
+    self.validate_operations_sequence()
 
     def set_required_items(self, reset_only_qty=False):
 
