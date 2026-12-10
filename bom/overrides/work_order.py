@@ -1,4 +1,3 @@
-
 import json
 
 import frappe
@@ -27,7 +26,10 @@ class CustomWorkOrder(WorkOrder):
         self.calculate_operating_cost()
         self.validate_qty()
         self.validate_transfer_against()
-        super().validate_operation_time()
+
+        # ERPNext v15.128.0 compatibility
+        # Replaces validate_operation_time()
+        self.validate_operations()
 
         self.status = self.get_status()
 
