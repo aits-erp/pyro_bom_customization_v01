@@ -6,6 +6,345 @@ from frappe import _
 from frappe.utils import cint, flt
 
 from erpnext.manufacturing.doctype.work_order.work_order import get_item_details
+def get_sales_order_item_reservation_maps(so_item_names):
+    """
+    Calculate quantities reserved by active Custom Production Work Orders.
+
+    Draft and submitted Work Orders reserve quantities.
+    Cancelled Work Orders do not reserve quantities.
+    """
+
+    so_item_names = tuple(dict.fromkeys(so_item_names or []))
+
+    reserved_map = {}
+    produced_map = {}
+
+    if not so_item_names:
+        return reserved_map, produced_map
+
+    child_link_exists = frappe.db.has_column(
+        "Work Order Finished Good",
+        "custom_sales_order_item_"
+    )
+
+    produced_column_exists = frappe.db.has_column(
+        "Work Order Finished Good",
+        "produced_quantity"
+    )
+
+    if child_link_exists:
+
+        produced_expression = (
+            "COALESCE(SUM(fg.produced_quantity), 0)"
+            if produced_column_exists
+            else "0"
+        )
+
+        rows = frappe.db.sql(
+            f"""
+            SELECT
+                fg.custom_sales_order_item_ AS sales_order_item,
+                COALESCE(SUM(fg.quantity), 0) AS reserved_qty,
+                {produced_expression} AS produced_qty
+
+            FROM `tabWork Order Finished Good` fg
+
+            INNER JOIN `tabWork Order` wo
+                ON wo.name = fg.parent
+
+            WHERE
+                wo.docstatus < 2
+                AND IFNULL(wo.custom_source_production_bom, '') != ''
+                AND fg.parenttype = 'Work Order'
+                AND fg.parentfield = 'custom_finished_goods'
+                AND IFNULL(fg.custom_sales_order_item_, '') != ''
+                AND fg.custom_sales_order_item_ IN %s
+
+            GROUP BY fg.custom_sales_order_item_
+            """,
+            (so_item_names,),
+            as_dict=True
+        )
+
+        for row in rows:
+            key = row.sales_order_item
+
+            reserved_map[key] = (
+                reserved_map.get(key, 0)
+                + flt(row.reserved_qty)
+            )
+
+            produced_map[key] = (
+                produced_map.get(key, 0)
+                + flt(row.produced_qty)
+            )
+
+    # Compatibility with older custom Work Orders that do not
+    # contain the Finished Goods child rows.
+    parent_fields = []
+
+    if frappe.db.has_column("Work Order", "custom_so_item"):
+        parent_fields.append("NULLIF(wo.custom_so_item, '')")
+
+    if frappe.db.has_column("Work Order", "sales_order_item"):
+        parent_fields.append("NULLIF(wo.sales_order_item, '')")
+
+    if parent_fields:
+
+        parent_reference = "COALESCE({})".format(
+            ", ".join(parent_fields)
+        )
+
+        fallback_rows = frappe.db.sql(
+            f"""
+            SELECT
+                {parent_reference} AS sales_order_item,
+                COALESCE(SUM(wo.qty), 0) AS reserved_qty,
+                COALESCE(SUM(wo.produced_qty), 0) AS produced_qty
+
+            FROM `tabWork Order` wo
+
+            WHERE
+                wo.docstatus < 2
+                AND IFNULL(wo.custom_source_production_bom, '') != ''
+                AND {parent_reference} IN %s
+
+                AND NOT EXISTS (
+                    SELECT 1
+                    FROM `tabWork Order Finished Good` fg
+                    WHERE
+                        fg.parent = wo.name
+                        AND fg.parenttype = 'Work Order'
+                        AND fg.parentfield = 'custom_finished_goods'
+                )
+
+            GROUP BY {parent_reference}
+            """,
+            (so_item_names,),
+            as_dict=True
+        )
+
+        for row in fallback_rows:
+            key = row.sales_order_item
+
+            reserved_map[key] = (
+                reserved_map.get(key, 0)
+                + flt(row.reserved_qty)
+            )
+
+            produced_map[key] = (
+                produced_map.get(key, 0)
+                + flt(row.produced_qty)
+            )
+
+    return reserved_map, produced_map
+
+
+def build_sales_order_fg_balance(so):
+    """
+    Build the balance for every Sales Order Item.
+    Work Order quantities and SO stock quantities are compared
+    in Stock UOM.
+    """
+
+    so_item_names = [row.name for row in so.items]
+
+    reserved_map, produced_map = (
+        get_sales_order_item_reservation_maps(so_item_names)
+    )
+
+    result = []
+
+    for row in so.items:
+
+        ordered_stock_qty = (
+            flt(row.stock_qty)
+            or flt(row.qty)
+        )
+
+        reserved_qty = flt(
+            reserved_map.get(row.name, 0)
+        )
+
+        produced_qty = flt(
+            produced_map.get(row.name, 0)
+        )
+
+        balance_qty = max(
+            0,
+            ordered_stock_qty - reserved_qty
+        )
+
+        result.append({
+            "sales_order_item": row.name,
+            "item_code": row.item_code,
+            "item_name": row.item_name,
+            "model_number": row.get("custom_model_no"),
+            "uom": row.uom,
+            "stock_uom": row.stock_uom,
+            "ordered_qty": flt(row.qty),
+            "ordered_stock_qty": ordered_stock_qty,
+            "reserved_qty": reserved_qty,
+            "produced_qty": produced_qty,
+            "balance_qty": balance_qty,
+            "target_warehouse": row.warehouse,
+        })
+
+    return result
+
+
+def save_custom_bom_fg_balance(bom_name, so):   
+    """
+    Save the current FG balance snapshot in the Custom Production BOM.
+    """
+
+    bom_meta = frappe.get_meta("BOM")
+
+    if not bom_meta.has_field("custom_fg_balance_json"):
+        return
+
+    balance_rows = build_sales_order_fg_balance(so)
+
+    frappe.db.set_value(
+        "BOM",
+        bom_name,
+        "custom_fg_balance_json",
+        json.dumps(balance_rows),
+        update_modified=False
+    )
+
+
+@frappe.whitelist()
+def search_available_custom_production_sales_orders(
+    doctype, txt, searchfield, start, page_len, filters=None
+):
+    """
+    Show only submitted Sales Orders that do not have
+    another active Custom Production BOM.
+    """
+
+    if isinstance(filters, str):
+        filters = frappe.parse_json(filters)
+
+    filters = filters or {}
+    current_bom = filters.get("current_bom") or ""
+
+    search_txt = f"%{txt}%"
+
+    return frappe.db.sql(
+        """
+        SELECT so.name, so.customer_name
+        FROM `tabSales Order` so
+        WHERE
+            so.docstatus = 1
+            AND so.status NOT IN ('Closed', 'Cancelled')
+            AND (
+                so.name LIKE %s
+                OR so.customer_name LIKE %s
+            )
+            AND NOT EXISTS (
+                SELECT 1
+                FROM `tabBOM` b
+                WHERE
+                    b.custom_custom_production_bom = 1
+                    AND b.custom_sales_order = so.name
+                    AND b.docstatus < 2
+                    AND b.name != %s
+            )
+        ORDER BY so.modified DESC
+        LIMIT %s, %s
+        """,
+        (
+            search_txt,
+            search_txt,
+            current_bom,
+            int(start),
+            int(page_len)
+        ),
+        as_list=True
+    )
+
+
+def validate_custom_production_bom_sales_order(doc, method=None):
+
+    if not cint(doc.get("custom_custom_production_bom")):
+        return
+
+    so_name = doc.get("custom_sales_order")
+
+    if not so_name:
+        return
+
+    frappe.db.sql(
+        """
+        SELECT name
+        FROM `tabSales Order`
+        WHERE name = %s
+        FOR UPDATE
+        """,
+        (so_name,)
+    )
+
+    existing = frappe.db.sql(
+        """
+        SELECT name
+        FROM `tabBOM`
+        WHERE
+            custom_custom_production_bom = 1
+            AND custom_sales_order = %s
+            AND docstatus < 2
+            AND name != %s
+        LIMIT 1
+        """,
+        (so_name, doc.name or ""),
+        as_list=True
+    )
+
+    if existing:
+        frappe.throw(
+            _(
+                "Sales Order {0} is already linked to active "
+                "Custom Production BOM {1}. Cancel the existing BOM first."
+            ).format(
+                so_name,
+                frappe.utils.get_link_to_form("BOM", existing[0][0])
+            )
+        )
+
+def refresh_source_bom_balance_from_work_order(doc, method=None):
+    """Refresh the source Custom Production BOM balance after WO insert/cancel."""
+
+    source_bom = doc.get("custom_source_production_bom")
+    if not source_bom:
+        return
+
+    bom = frappe.get_doc("BOM", source_bom)
+    if not cint(bom.get("custom_custom_production_bom")) or not bom.custom_sales_order:
+        return
+
+    so = frappe.get_doc("Sales Order", bom.custom_sales_order)
+    save_custom_bom_fg_balance(bom.name, so)
+
+
+def refresh_source_bom_balance_from_stock_entry(doc, method=None):
+    """Refresh the source BOM snapshot after Manufacture entry submit/cancel."""
+
+    if doc.get("purpose") != "Manufacture" or not doc.get("work_order"):
+        return
+
+    source_bom = frappe.db.get_value(
+        "Work Order", doc.work_order, "custom_source_production_bom"
+    )
+    if not source_bom:
+        return
+
+    bom = frappe.get_doc("BOM", source_bom)
+    if not cint(bom.get("custom_custom_production_bom")) or not bom.custom_sales_order:
+        return
+
+    so = frappe.get_doc("Sales Order", bom.custom_sales_order)
+    save_custom_bom_fg_balance(bom.name, so)
+
 
 @frappe.whitelist()
 def get_production_order_data(bom_no):
@@ -32,9 +371,15 @@ def get_production_order_data(bom_no):
     if so.company != bom.company:
         frappe.throw(_("The Sales Order and BOM must belong to the same Company."))
 
+    # Use the Work Order child-table allocations as the source of truth.
+    balance_rows = build_sales_order_fg_balance(so)
+    save_custom_bom_fg_balance(bom.name, so)
+    balance_by_so_item = {row["sales_order_item"]: row for row in balance_rows}
+
     fg_items = []
 
     for row in so.items:
+        balance = balance_by_so_item[row.name]
         fg_items.append({
             "sales_order_item": row.name,
             "item_code": row.item_code,
@@ -42,10 +387,13 @@ def get_production_order_data(bom_no):
             "custom_model_no": row.get("custom_model_no"),
             "uom": row.uom,
             "stock_uom": row.stock_uom,
-            "ordered_qty": flt(row.qty),
-            "stock_qty": flt(row.stock_qty),
-            "produced_qty": flt(row.produced_qty),
-            "work_order_qty": flt(row.work_order_qty),
+            "ordered_qty": balance["ordered_qty"],
+            "ordered_stock_qty": balance["ordered_stock_qty"],
+            "reserved_qty": balance["reserved_qty"],
+            "produced_qty": balance["produced_qty"],
+            "balance_qty": balance["balance_qty"],
+            "work_order_qty": balance["reserved_qty"],
+            "target_warehouse": row.warehouse,
         })
 
     raw_materials = []
@@ -112,6 +460,14 @@ def create_production_work_orders(bom_no, production_data):
     if not master_bom.custom_sales_order:
         frappe.throw(_("Please select a Sales Order in the Custom Production BOM."))
 
+    # Serialize allocation attempts for this Sales Order. The lock is held
+    # until the transaction commits, preventing two requests from reserving
+    # the same Sales Order quantities at the same time.
+    frappe.db.sql(
+        "SELECT name FROM `tabSales Order` WHERE name = %s FOR UPDATE",
+        (master_bom.custom_sales_order,)
+    )
+
     so = frappe.get_doc("Sales Order", master_bom.custom_sales_order)
     so.check_permission("read")
 
@@ -143,6 +499,10 @@ def create_production_work_orders(bom_no, production_data):
     so_items = {row.name: row for row in so.items}
     master_rm = {row.name: row for row in master_bom.items}
 
+    reserved_map, produced_map = get_sales_order_item_reservation_maps(
+        list(so_items.keys())
+    )
+
     selected_so_rows = set()
     finished_goods = []
     finished_good_mappings = []
@@ -173,11 +533,10 @@ def create_production_work_orders(bom_no, production_data):
                 .format(so_row.item_code)
             )
 
-        remaining_qty = (
-            flt(so_row.qty)
-            - flt(so_row.produced_qty)
-            - flt(so_row.work_order_qty)
-        )
+        # Dialog quantities are in Stock UOM, matching Work Order FG rows.
+        ordered_stock_qty = flt(so_row.stock_qty) or flt(so_row.qty)
+        already_reserved_qty = flt(reserved_map.get(so_item_name, 0))
+        remaining_qty = max(0, ordered_stock_qty - already_reserved_qty)
 
         if production_qty > remaining_qty:
             frappe.throw(
@@ -461,6 +820,9 @@ def create_production_work_orders(bom_no, production_data):
 
     # Save as one draft Work Order. No new BOM is created.
     wo_doc.insert()
+
+    # Refresh the persisted Sales Order FG balance after reserving quantities.
+    save_custom_bom_fg_balance(master_bom.name, so)
 
     return {
         "message": _("One combined draft Work Order was created successfully."),

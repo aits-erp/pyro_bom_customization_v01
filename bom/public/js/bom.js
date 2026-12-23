@@ -1,13 +1,19 @@
-
 frappe.ui.form.on("BOM", {
+    setup(frm) {
+        set_custom_sales_order_query(frm);
+    },
+
     refresh(frm) {
+        set_custom_sales_order_query(frm);
         update_bom_fields(frm);
 
         if (
             frm.doc.docstatus === 1 &&
             cint(frm.doc.custom_custom_production_bom)
         ) {
-            // Replace the standard Work Order button.
+            refresh_fg_balance_panel(frm);
+
+            // Replace ERPNext's standard Work Order button.
             frm.page.remove_inner_button(__("Work Order"), __("Create"));
 
             frm.add_custom_button(
@@ -15,17 +21,29 @@ frappe.ui.form.on("BOM", {
                 () => open_custom_production_dialog(frm),
                 __("Create")
             );
+        } else if (frm.fields_dict.custom_fg_balance_html) {
+            frm.fields_dict.custom_fg_balance_html.$wrapper.empty();
         }
     },
 
     custom_custom_production_bom(frm) {
         update_bom_fields(frm);
+        set_custom_sales_order_query(frm);
+    },
+
+    custom_sales_order(frm) {
+        if (
+            frm.doc.docstatus === 1 &&
+            cint(frm.doc.custom_custom_production_bom)
+        ) {
+            refresh_fg_balance_panel(frm);
+        }
     }
 });
 
 
 // ============================================================
-// Update Custom Production BOM fields
+// Custom Production BOM field behaviour
 // ============================================================
 
 function update_bom_fields(frm) {
@@ -39,6 +57,128 @@ function update_bom_fields(frm) {
 
     frm.refresh_field("item");
     frm.refresh_field("quantity");
+}
+
+
+// ============================================================
+// Sales Order Link filter
+// ============================================================
+
+function set_custom_sales_order_query(frm) {
+    if (!frm.fields_dict.custom_sales_order) {
+        return;
+    }
+
+    frm.set_query("custom_sales_order", function () {
+        return {
+            query: "bom.api.search_available_custom_production_sales_orders",
+            filters: {
+                current_bom: frm.doc.name || ""
+            }
+        };
+    });
+}
+
+
+// ============================================================
+// Refresh and display Sales Order Finished Good balances
+// ============================================================
+
+function refresh_fg_balance_panel(frm) {
+    if (!frm.fields_dict.custom_fg_balance_html) {
+        return;
+    }
+
+    if (
+        !frm.doc.name ||
+        !frm.doc.custom_sales_order ||
+        frm.doc.docstatus !== 1 ||
+        !cint(frm.doc.custom_custom_production_bom)
+    ) {
+        frm.fields_dict.custom_fg_balance_html.$wrapper.empty();
+        return;
+    }
+
+    frappe.call({
+        method: "bom.api.get_production_order_data",
+        args: {
+            bom_no: frm.doc.name
+        },
+        callback(r) {
+            if (r.message) {
+                render_fg_balance_panel(frm, r.message.fg_items || []);
+            }
+        }
+    });
+}
+
+
+function render_fg_balance_panel(frm, items) {
+    const field = frm.fields_dict.custom_fg_balance_html;
+
+    if (!field) {
+        return;
+    }
+
+    const wrapper = field.$wrapper;
+
+    if (!items || !items.length) {
+        wrapper.html(
+            `<p class="text-muted">${__("No Sales Order Finished Goods found.")}</p>`
+        );
+        return;
+    }
+
+    let html = `
+        <div class="table-responsive">
+            <table class="table table-bordered table-hover">
+                <thead>
+                    <tr>
+                        <th>${__("Finished Good")}</th>
+                        <th>${__("Ordered Qty")}</th>
+                        <th>${__("Reserved Qty")}</th>
+                        <th>${__("Produced Qty")}</th>
+                        <th>${__("Available Balance")}</th>
+                        <th>${__("Status")}</th>
+                    </tr>
+                </thead>
+                <tbody>
+    `;
+
+    items.forEach(fg => {
+        const balance = flt(fg.balance_qty);
+        const uom = frappe.utils.escape_html(fg.stock_uom || fg.uom || "");
+        const status = balance > 0
+            ? `<span class="text-success">${__("Available")}</span>`
+            : `<span class="text-muted">${__("Fully Allocated")}</span>`;
+
+        html += `
+            <tr>
+                <td>
+                    <strong>${frappe.utils.escape_html(fg.item_code || "")}</strong>
+                    <div class="text-muted small">
+                        ${frappe.utils.escape_html(fg.item_name || "")}
+                    </div>
+                </td>
+                <td>${frappe.format(fg.ordered_stock_qty, { fieldtype: "Float" })} ${uom}</td>
+                <td>${frappe.format(fg.reserved_qty, { fieldtype: "Float" })} ${uom}</td>
+                <td>${frappe.format(fg.produced_qty, { fieldtype: "Float" })} ${uom}</td>
+                <td><strong>${frappe.format(balance, { fieldtype: "Float" })} ${uom}</strong></td>
+                <td>${status}</td>
+            </tr>
+        `;
+    });
+
+    html += `
+                </tbody>
+            </table>
+        </div>
+        <p class="text-muted small">
+            ${__("Available Balance = Ordered Stock Qty - Quantity Reserved by active Work Orders.")}
+        </p>
+    `;
+
+    wrapper.html(html);
 }
 
 
@@ -65,7 +205,7 @@ function open_custom_production_dialog(frm) {
 
 
 // ============================================================
-// Create production dialog
+// Create combined Work Order dialog
 // ============================================================
 
 function show_combined_production_dialog(frm, data) {
@@ -73,16 +213,33 @@ function show_combined_production_dialog(frm, data) {
 
     const fields = [];
 
-    data.fg_items.forEach((fg, index) => {
-        const remaining = flt(
-            fg.ordered_qty - fg.produced_qty - fg.work_order_qty
+    // Keep the original array index because fieldnames and RM allocations
+    // are stored against that index throughout this dialog.
+    const available_fg_items = (data.fg_items || [])
+        .map((fg, index) => ({
+            ...fg,
+            _dialog_index: index
+        }))
+        .filter(fg => flt(fg.balance_qty) > 0);
+
+    if (!available_fg_items.length) {
+        frappe.msgprint(
+            __("All Finished Goods are already allocated to active Work Orders.")
         );
+        return;
+    }
+
+    available_fg_items.forEach(fg => {
+        const index = fg._dialog_index;
+        const remaining = flt(fg.balance_qty);
 
         const rm_field = `rm_select_${index}`;
         const html_field = `rm_qty_html_${index}`;
+        const preview_field = `allocation_preview_${index}`;
 
-        const fg_display_name = fg.custom_model_no
-            ? `${fg.custom_model_no} - ${fg.item_name || fg.item_code}`
+        const model_no = fg.model_number || fg.custom_model_no;
+        const fg_display_name = model_no
+            ? `${model_no} - ${fg.item_name || fg.item_code}`
             : (fg.item_name || fg.item_code);
 
         fields.push({
@@ -97,6 +254,12 @@ function show_combined_production_dialog(frm, data) {
 
             onchange() {
                 update_rm_bom_availability(dialog, data);
+                update_fg_balance_preview(
+                    dialog,
+                    index,
+                    remaining,
+                    fg.stock_uom || fg.uom
+                );
             }
         });
 
@@ -108,15 +271,26 @@ function show_combined_production_dialog(frm, data) {
 
             onchange() {
                 update_rm_bom_availability(dialog, data);
+                update_fg_balance_preview(
+                    dialog,
+                    index,
+                    remaining,
+                    fg.stock_uom || fg.uom
+                );
             }
         });
 
         fields.push({
-            fieldtype: "Data",
+            fieldtype: "Float",
             fieldname: `remaining_${index}`,
-            label: __("Remaining Sales Order Quantity"),
+            label: __("Available Balance Before This Work Order"),
             default: remaining,
             read_only: 1
+        });
+
+        fields.push({
+            fieldtype: "HTML",
+            fieldname: preview_field
         });
 
         fields.push({
@@ -127,7 +301,7 @@ function show_combined_production_dialog(frm, data) {
             get_data(txt) {
                 const search = (txt || "").toLowerCase();
 
-                return data.raw_materials
+                return (data.raw_materials || [])
                     .filter(rm => {
                         const value =
                             `${rm.item_code} ${rm.item_name || ""}`.toLowerCase();
@@ -162,22 +336,21 @@ function show_combined_production_dialog(frm, data) {
             const selected = [];
             let has_error = false;
 
-            data.fg_items.forEach((fg, index) => {
+            available_fg_items.forEach(fg => {
+                const index = fg._dialog_index;
+
                 if (!values[`select_fg_${index}`]) {
                     return;
                 }
 
                 const qty = flt(values[`fg_qty_${index}`]);
-
-                const remaining = flt(
-                    fg.ordered_qty - fg.produced_qty - fg.work_order_qty
-                );
+                const remaining = flt(fg.balance_qty);
 
                 if (qty <= 0 || qty > remaining) {
                     frappe.msgprint(
                         __(
-                            "Enter a valid production quantity for {0}. Remaining quantity: {1}",
-                            [fg.item_code, remaining]
+                            "Enter a valid production quantity for {0}. Available balance: {1} {2}.",
+                            [fg.item_code, remaining, fg.stock_uom || fg.uom]
                         )
                     );
 
@@ -205,7 +378,7 @@ function show_combined_production_dialog(frm, data) {
                 const raw_materials = [];
 
                 selected_rm.forEach(rm_label => {
-                    const rm = data.raw_materials.find(
+                    const rm = (data.raw_materials || []).find(
                         row => get_rm_display_value(row) === rm_label
                     );
 
@@ -244,7 +417,8 @@ function show_combined_production_dialog(frm, data) {
                         return;
                     }
 
-                    // Available quantity after allocations to previous FGs.
+                    // Check the quantity remaining in the Custom Production BOM
+                    // after allocations to earlier selected FGs in this dialog.
                     const available_qty = get_available_rm_qty(
                         dialog,
                         data,
@@ -271,7 +445,8 @@ function show_combined_production_dialog(frm, data) {
                         return;
                     }
 
-                    // Save the current FG-specific consumption.
+                    dialog.rm_qty_values = dialog.rm_qty_values || {};
+                    dialog.rm_qty_values[index] = dialog.rm_qty_values[index] || {};
                     dialog.rm_qty_values[index][bom_item] = input.val();
 
                     raw_materials.push({
@@ -302,7 +477,6 @@ function show_combined_production_dialog(frm, data) {
             }
 
             dialog.hide();
-
             create_custom_work_orders(frm, selected);
         }
     });
@@ -311,6 +485,40 @@ function show_combined_production_dialog(frm, data) {
     dialog.rm_qty_values = {};
 
     dialog.show();
+
+    // Render an initial remaining-balance preview for each visible FG.
+    available_fg_items.forEach(fg => {
+        update_fg_balance_preview(
+            dialog,
+            fg._dialog_index,
+            flt(fg.balance_qty),
+            fg.stock_uom || fg.uom
+        );
+    });
+}
+
+
+// ============================================================
+// Dynamic FG remaining-balance preview
+// ============================================================
+
+function update_fg_balance_preview(dialog, index, available, uom) {
+    if (!dialog || !dialog.fields_dict[`allocation_preview_${index}`]) {
+        return;
+    }
+
+    const selected = !!dialog.get_value(`select_fg_${index}`);
+    const qty = flt(dialog.get_value(`fg_qty_${index}`));
+    const after_qty = selected ? Math.max(0, flt(available) - qty) : flt(available);
+    const over_limit = selected && qty > flt(available);
+
+    const message = over_limit
+        ? `<span class="text-danger">${__("Entered quantity exceeds available balance.")}</span>`
+        : `<span class="text-success">${__("Balance after this Work Order:")} <strong>${frappe.format(after_qty, { fieldtype: "Float" })} ${frappe.utils.escape_html(uom || "")}</strong></span>`;
+
+    dialog.fields_dict[`allocation_preview_${index}`].$wrapper.html(
+        `<div class="small" style="margin: 4px 0 12px 0;">${message}</div>`
+    );
 }
 
 
@@ -324,12 +532,12 @@ function get_rm_display_value(rm) {
 
 
 // ============================================================
-// Calculate remaining BOM quantity for the current FG
+// Calculate remaining BOM Raw Material quantity for current FG
 // Only allocations from earlier selected FGs are deducted.
 // ============================================================
 
 function get_available_rm_qty(dialog, data, bom_item, fg_index) {
-    const rm = data.raw_materials.find(
+    const rm = (data.raw_materials || []).find(
         row => String(row.bom_item) === String(bom_item)
     );
 
@@ -338,10 +546,15 @@ function get_available_rm_qty(dialog, data, bom_item, fg_index) {
     }
 
     const master_qty = flt(rm.master_qty);
-
     let allocated_qty = 0;
 
     for (let index = 0; index < fg_index; index++) {
+        // Fully allocated FGs are filtered out of the dialog, so their
+        // checkbox fields may not exist. Skip those missing fields safely.
+        if (!dialog.fields_dict[`select_fg_${index}`]) {
+            continue;
+        }
+
         // Only selected earlier Finished Goods consume allocation.
         if (!dialog.get_value(`select_fg_${index}`)) {
             continue;
@@ -382,11 +595,11 @@ function update_rm_bom_availability(dialog, data) {
         return;
     }
 
-    data.fg_items.forEach((fg, index) => {
+    (data.fg_items || []).forEach((fg, index) => {
         const html_field = `rm_qty_html_${index}`;
-
         const field = dialog.fields_dict[html_field];
 
+        // This FG may be fully allocated and therefore hidden.
         if (!field) {
             return;
         }
@@ -479,7 +692,7 @@ function render_selected_rm(dialog, data, fg_index) {
     `;
 
     selected.forEach(rm_label => {
-        const rm = data.raw_materials.find(
+        const rm = (data.raw_materials || []).find(
             row => get_rm_display_value(row) === rm_label
         );
 
@@ -539,9 +752,7 @@ function render_selected_rm(dialog, data, fg_index) {
                         ${max_per_fg !== "" ? `max="${max_per_fg}"` : ""}
                         class="form-control"
                         data-bom-item="${frappe.utils.escape_html(bom_item)}"
-                        value="${frappe.utils.escape_html(
-                            String(entered_qty)
-                        )}"
+                        value="${frappe.utils.escape_html(String(entered_qty))}"
                         placeholder="${__("Enter Qty")}"
                     >
                 </td>
@@ -607,9 +818,7 @@ function create_custom_work_orders(frm, selected) {
 
             let html = `
                 <p>
-                    ${__(
-                        "One combined draft Work Order was created successfully."
-                    )}
+                    ${__("One combined draft Work Order was created successfully.")}
                 </p>
 
                 <p>
@@ -637,26 +846,19 @@ function create_custom_work_orders(frm, selected) {
                             <th>${__("Sales Order Item")}</th>
                         </tr>
                     </thead>
-
                     <tbody>
             `;
 
             (result.finished_goods || []).forEach(fg => {
                 html += `
                     <tr>
-                        <td>
-                            ${frappe.utils.escape_html(fg.item_code)}
-                        </td>
-
+                        <td>${frappe.utils.escape_html(fg.item_code)}</td>
                         <td>
                             ${fg.qty}
                             ${frappe.utils.escape_html(fg.stock_uom || "")}
                         </td>
-
                         <td>
-                            ${frappe.utils.escape_html(
-                                fg.sales_order_item || ""
-                            )}
+                            ${frappe.utils.escape_html(fg.sales_order_item || "")}
                         </td>
                     </tr>
                 `;
@@ -677,4 +879,3 @@ function create_custom_work_orders(frm, selected) {
         }
     });
 }
-// #hi
