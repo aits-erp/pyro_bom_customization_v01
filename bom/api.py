@@ -825,6 +825,7 @@
 #     save_custom_bom_fg_balance(master_bom.name, so)
 
 #     return {
+
 #         "message": _("One combined draft Work Order was created successfully."),
 #         "work_order": wo_doc.name,
 #         "work_order_qty": wo_doc.qty,
@@ -1092,6 +1093,7 @@ import json
 import frappe
 from frappe import _
 from frappe.utils import cint, flt, getdate
+from frappe import _ as frappe_translate
 
 from erpnext.manufacturing.doctype.work_order.work_order import get_item_details
 def get_sales_order_item_reservation_maps(so_item_names):
@@ -1768,9 +1770,15 @@ def create_production_work_orders(bom_no, production_data):
 
     # Existing Work Orders already reserve part of each BOM Item quantity.
     # Recheck this on the server; do not trust the browser's displayed balance.
-    existing_rm_allocation_map, _ = get_custom_bom_rm_planned_allocation_map(
+    # existing_rm_allocation_map, _ = get_custom_bom_rm_planned_allocation_map(
+    #     master_bom.name
+    # )
+
+    existing_rm_allocation_map, existing_latest_work_order_map = (
+    get_custom_bom_rm_planned_allocation_map(
         master_bom.name
     )
+)
     new_request_rm_allocation_map = {}
 
     selected_so_rows = set()
@@ -2127,7 +2135,8 @@ def create_production_work_orders(bom_no, production_data):
     save_custom_bom_fg_balance(master_bom.name, so)
 
     return {
-        "message": _("One combined draft Work Order was created successfully."),
+        # "message": _("One combined draft Work Order was created successfully."),
+        "message": "One combined draft Work Order was created successfully.",
         "work_order": wo_doc.name,
         "work_order_qty": wo_doc.qty,
         "work_order_stock_uom": wo_doc.stock_uom,

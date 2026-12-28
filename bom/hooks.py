@@ -19,38 +19,77 @@ override_doctype_class = {
     "Stock Entry": "bom.overrides.stock_entry.CustomStockEntry",
 }
 
-
-# Fixtures
 fixtures = [
+    # ============================================================
+    # CUSTOM FIELDS - ONLY THESE 32 RECORDS
+    # ============================================================
     {
         "dt": "Custom Field",
-        "or_filters": [
-            # Preserve existing Custom Fields
-            [
-                "dt",
-                "in",
-                [
-                    "BOM",
-                    "Work Order",
-                    "Work Order Finished Good",
-                    "Stock Entry Detail",
-                ],
-            ],
-
-            # Include ONLY these four BOM Item Custom Fields
+        "filters": [
             [
                 "name",
                 "in",
                 [
+                    # ------------------------------------------------
+                    # BOM - 4 fields
+                    # ------------------------------------------------
+                    "BOM-custom_sales_order",
+                    "BOM-custom_fg_balance_data",
+                    "BOM-custom_sales_order_fg_balance",
+                    "BOM-custom_custom_production_bom",
+
+                    # ------------------------------------------------
+                    # BOM ITEM - 4 fields
+                    # ------------------------------------------------
                     "BOM Item-custom_issued_qty",
                     "BOM Item-custom_balance_qty",
                     "BOM Item-custom_issued_date",
                     "BOM Item-custom_issued_by",
+
+                    # ------------------------------------------------
+                    # WORK ORDER - 5 fields
+                    # ------------------------------------------------
+                    "Work Order-custom_so_item",
+                    "Work Order-custom_source_production_bom",
+                    "Work Order-custom_fg_raw_material_mapping",
+                    "Work Order-custom_section_break_hy2ti",
+                    "Work Order-custom_finished_goods",
+
+                    # ------------------------------------------------
+                    # WORK ORDER FINISHED GOOD - 2 fields
+                    # ------------------------------------------------
+                    "Work Order Finished Good-custom_sales_order_item",
+                    "Work Order Finished Good-custom_sales_order_item_",
+
+                    # ------------------------------------------------
+                    # STOCK ENTRY DETAIL - 17 fields
+                    # ------------------------------------------------
+                    "Stock Entry Detail-taxable_value",
+                    "Stock Entry Detail-item_tax_template",
+                    "Stock Entry Detail-gst_hsn_code",
+                    "Stock Entry Detail-gst_treatment",
+                    "Stock Entry Detail-gst_details_section",
+                    "Stock Entry Detail-igst_rate",
+                    "Stock Entry Detail-cgst_rate",
+                    "Stock Entry Detail-sgst_rate",
+                    "Stock Entry Detail-cess_rate",
+                    "Stock Entry Detail-cess_non_advol_rate",
+                    "Stock Entry Detail-cb_gst_details",
+                    "Stock Entry Detail-igst_amount",
+                    "Stock Entry Detail-cgst_amount",
+                    "Stock Entry Detail-sgst_amount",
+                    "Stock Entry Detail-cess_amount",
+                    "Stock Entry Detail-cess_non_advol_amount",
+                    "Stock Entry Detail-custom_work_order_finished_good",
                 ],
-            ],
+            ]
         ],
     },
 
+    # ============================================================
+    # PROPERTY SETTER - BOM ITEM FIELD REQUIREMENT
+    # Keep the existing Property Setter customization
+    # ============================================================
     {
         "dt": "Property Setter",
         "filters": [
