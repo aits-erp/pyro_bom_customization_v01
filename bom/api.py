@@ -1,9 +1,11 @@
 
+
 # import json
 
 # import frappe
 # from frappe import _
-# from frappe.utils import cint, flt
+# from frappe.utils import cint, flt, getdate
+# from frappe import _ as frappe_translate
 
 # from erpnext.manufacturing.doctype.work_order.work_order import get_item_details
 # def get_sales_order_item_reservation_maps(so_item_names):
@@ -214,6 +216,170 @@
 #     )
 
 
+# def get_custom_bom_rm_planned_allocation_map(bom_name, exclude_work_order=None):
+#     """Return planned RM quantities reserved by active Work Orders.
+
+#     The allocation is keyed by the exact BOM Item child-row name stored in
+#     each Work Order's custom_fg_raw_material_mapping. required_qty is in the
+#     BOM Item UOM and is therefore compared with BOM Item.qty.
+#     """
+
+#     allocation_map = {}
+#     latest_work_order_map = {}
+
+#     if not frappe.db.has_column("Work Order", "custom_fg_raw_material_mapping"):
+#         return allocation_map, latest_work_order_map
+
+#     filters = {
+#         "custom_source_production_bom": bom_name,
+#         "docstatus": ["<", 2],
+#     }
+#     if exclude_work_order:
+#         filters["name"] = ["!=", exclude_work_order]
+
+#     work_orders = frappe.get_all(
+#         "Work Order",
+#         filters=filters,
+#         fields=["name", "owner", "creation", "custom_fg_raw_material_mapping"],
+#         order_by="creation asc, name asc",
+#     )
+
+#     for work_order in work_orders:
+#         raw_mapping = work_order.get("custom_fg_raw_material_mapping")
+#         if not raw_mapping:
+#             continue
+
+#         try:
+#             mapping = (
+#                 json.loads(raw_mapping)
+#                 if isinstance(raw_mapping, str)
+#                 else raw_mapping
+#             )
+#         except (TypeError, ValueError):
+#             frappe.throw(
+#                 _(
+#                     "Could not read Raw Material allocation data from Work Order {0}. "
+#                     "Please correct that Work Order before creating another one."
+#                 ).format(work_order.name)
+#             )
+
+#         if not isinstance(mapping, dict):
+#             frappe.throw(
+#                 _("Raw Material allocation data is invalid in Work Order {0}.")
+#                 .format(work_order.name)
+#             )
+
+#         # The per-FG mapping preserves the exact source BOM Item row. The
+#         # combined raw_material_totals section does not, so do not aggregate it.
+#         for fg in mapping.get("finished_goods", []) or []:
+#             fg_qty = flt(fg.get("quantity") or fg.get("qty"))
+
+#             for rm in fg.get("raw_materials", []) or []:
+#                 bom_item_name = rm.get("source_bom_item") or rm.get("bom_item")
+#                 if not bom_item_name:
+#                     continue
+
+#                 allocated_qty = flt(rm.get("required_qty"))
+#                 if not allocated_qty:
+#                     allocated_qty = flt(rm.get("consumption_per_fg")) * fg_qty
+
+#                 if allocated_qty <= 0:
+#                     continue
+
+#                 allocation_map[bom_item_name] = (
+#                     allocation_map.get(bom_item_name, 0) + allocated_qty
+#                 )
+
+#                 # Work Orders are read oldest first. The latest contributing
+#                 # Work Order supplies the Issued Date and Issued By values.
+#                 latest_work_order_map[bom_item_name] = {
+#                     "work_order": work_order.name,
+#                     "issued_date": getdate(work_order.creation),
+#                     "issued_by": work_order.owner,
+#                 }
+
+#     return allocation_map, latest_work_order_map
+
+
+# def update_custom_bom_item_planned_allocation(bom_name, exclude_work_order=None):
+#     """Recalculate the four BOM Item fields from active Work Order plans.
+
+#     Issued Qty means planned RM allocation at Work Order creation, as
+#     requested. Draft and submitted Work Orders count; cancelled/deleted
+#     Work Orders are excluded.
+#     """
+
+#     bom = frappe.get_doc("BOM", bom_name)
+#     if not cint(bom.get("custom_custom_production_bom")):
+#         return {}, {}
+
+#     allocation_map, latest_work_order_map = (
+#         get_custom_bom_rm_planned_allocation_map(
+#             bom.name,
+#             exclude_work_order=exclude_work_order,
+#         )
+#     )
+
+#     item_meta = frappe.get_meta("BOM Item")
+#     fieldnames = [
+#         "custom_issued_qty",
+#         "custom_balance_qty",
+#         "custom_issued_date",
+#         "custom_issued_by",
+#     ]
+#     available_fields = {
+#         fieldname for fieldname in fieldnames if item_meta.has_field(fieldname)
+#     }
+
+#     # This allows the app to remain usable while fixtures are being deployed.
+#     # Once the four fields exist, all four are recalculated on every call.
+#     if not available_fields:
+#         return allocation_map, latest_work_order_map
+
+#     for row in bom.items:
+#         issued_qty = flt(allocation_map.get(row.name, 0))
+#         balance_qty = max(0, flt(row.qty) - issued_qty)
+#         latest = latest_work_order_map.get(row.name) or {}
+
+#         values = {}
+#         if "custom_issued_qty" in available_fields:
+#             values["custom_issued_qty"] = issued_qty
+#         if "custom_balance_qty" in available_fields:
+#             values["custom_balance_qty"] = balance_qty
+#         if "custom_issued_date" in available_fields:
+#             values["custom_issued_date"] = latest.get("issued_date")
+#         if "custom_issued_by" in available_fields:
+#             values["custom_issued_by"] = latest.get("issued_by")
+
+#         if values:
+#             frappe.db.set_value(
+#                 "BOM Item",
+#                 row.name,
+#                 values,
+#                 update_modified=False,
+#             )
+
+#     return allocation_map, latest_work_order_map
+
+
+# def refresh_bom_item_planned_allocation(doc, method=None):
+#     """Refresh planned BOM Item allocation after Work Order lifecycle events."""
+
+#     source_bom = doc.get("custom_source_production_bom")
+#     if not source_bom:
+#         return
+
+#     # During cancellation or deletion, exclude the current row explicitly:
+#     # the database may still return the document while its hook is running.
+#     exclude_work_order = (
+#         doc.name if method in ("on_cancel", "on_trash") else None
+#     )
+#     update_custom_bom_item_planned_allocation(
+#         source_bom,
+#         exclude_work_order=exclude_work_order,
+#     )
+
+
 # @frappe.whitelist()
 # def search_available_custom_production_sales_orders(
 #     doctype, txt, searchfield, start, page_len, filters=None
@@ -396,9 +562,17 @@
 #             "target_warehouse": row.warehouse,
 #         })
 
+#     # Recalculate BOM Item planned allocation from existing active Work Orders.
+#     # master_qty is the remaining amount available to the next Work Order.
+#     rm_allocation_map, _ = update_custom_bom_item_planned_allocation(bom.name)
+
 #     raw_materials = []
 
 #     for row in bom.items:
+#         issued_qty = flt(rm_allocation_map.get(row.name, 0))
+#         original_master_qty = flt(row.qty)
+#         available_master_qty = max(0, original_master_qty - issued_qty)
+
 #         raw_materials.append({
 #             "bom_item": row.name,
 #             "item_code": row.item_code,
@@ -407,7 +581,10 @@
 #             "uom": row.uom,
 #             "stock_uom": row.stock_uom,
 #             "conversion_factor": flt(row.conversion_factor) or 1,
-#             "master_qty": flt(row.qty),
+#             "master_qty": available_master_qty,
+#             "original_master_qty": original_master_qty,
+#             "issued_qty": issued_qty,
+#             "balance_qty": available_master_qty,
 #             "stock_qty": flt(row.stock_qty),
 #             "source_warehouse": row.source_warehouse,
 #             "operation": row.operation,
@@ -502,6 +679,19 @@
 #     reserved_map, produced_map = get_sales_order_item_reservation_maps(
 #         list(so_items.keys())
 #     )
+
+#     # Existing Work Orders already reserve part of each BOM Item quantity.
+#     # Recheck this on the server; do not trust the browser's displayed balance.
+#     # existing_rm_allocation_map, _ = get_custom_bom_rm_planned_allocation_map(
+#     #     master_bom.name
+#     # )
+
+#     existing_rm_allocation_map, existing_latest_work_order_map = (
+#     get_custom_bom_rm_planned_allocation_map(
+#         master_bom.name
+#     )
+# )
+#     new_request_rm_allocation_map = {}
 
 #     selected_so_rows = set()
 #     finished_goods = []
@@ -609,6 +799,38 @@
 
 #             # User-entered consumption is per one FG.
 #             required_qty = consumption_per_fg * production_qty
+
+#             # Validate against the BOM Item's remaining quantity, including
+#             # prior active Work Orders and earlier FGs in this same request.
+#             already_allocated_qty = flt(
+#                 existing_rm_allocation_map.get(source_rm.name, 0)
+#             )
+#             allocated_in_this_request = flt(
+#                 new_request_rm_allocation_map.get(source_rm.name, 0)
+#             )
+#             available_bom_qty = max(
+#                 0,
+#                 flt(source_rm.qty)
+#                 - already_allocated_qty
+#                 - allocated_in_this_request,
+#             )
+
+#             if required_qty > available_bom_qty + 0.000001:
+#                 frappe.throw(
+#                     _(
+#                         "Raw Material {0}: requested allocation {1} {2} exceeds "
+#                         "the remaining BOM quantity {3} {2}."
+#                     ).format(
+#                         source_rm.item_code,
+#                         required_qty,
+#                         source_rm.uom or "",
+#                         available_bom_qty,
+#                     )
+#                 )
+
+#             new_request_rm_allocation_map[source_rm.name] = (
+#                 allocated_in_this_request + required_qty
+#             )
 
 #             # Combined Work Order quantities are maintained in Stock UOM.
 #             required_stock_qty = required_qty * conversion_factor
@@ -825,8 +1047,8 @@
 #     save_custom_bom_fg_balance(master_bom.name, so)
 
 #     return {
-
-#         "message": _("One combined draft Work Order was created successfully."),
+#         # "message": _("One combined draft Work Order was created successfully."),
+#         "message": "One combined draft Work Order was created successfully.",
 #         "work_order": wo_doc.name,
 #         "work_order_qty": wo_doc.qty,
 #         "work_order_stock_uom": wo_doc.stock_uom,
@@ -1088,6 +1310,8 @@
 
 
 
+
+
 import json
 
 import frappe
@@ -1168,6 +1392,36 @@ def get_sales_order_item_reservation_maps(so_item_names):
                 produced_map.get(key, 0)
                 + flt(row.produced_qty)
             )
+
+    # Release actual submitted loss from SO reservations (not RM allocations).
+    # Loss-bearing entries have exactly one linked finished-good detail.
+    if child_link_exists and frappe.db.has_column(
+        "Stock Entry Detail", "custom_work_order_finished_good"
+    ):
+        loss_rows = frappe.db.sql(
+            """
+            SELECT fg.custom_sales_order_item_ AS sales_order_item,
+                   COALESCE(SUM(se.process_loss_qty), 0) AS loss_qty
+            FROM `tabStock Entry` se
+            JOIN `tabStock Entry Detail` sed ON sed.parent = se.name
+            JOIN `tabWork Order Finished Good` fg
+                 ON fg.name = sed.custom_work_order_finished_good
+                 AND fg.parent = se.work_order
+            JOIN `tabWork Order` wo ON wo.name = se.work_order
+            WHERE se.docstatus = 1 AND se.purpose = 'Manufacture'
+                AND se.process_loss_qty > 0 AND sed.is_finished_item = 1
+                AND wo.docstatus < 2
+                AND IFNULL(wo.custom_source_production_bom, '') != ''
+                AND fg.parenttype = 'Work Order'
+                AND fg.parentfield = 'custom_finished_goods'
+                AND fg.custom_sales_order_item_ IN %s
+            GROUP BY fg.custom_sales_order_item_
+            """,
+            (so_item_names,), as_dict=True,
+        )
+        for row in loss_rows:
+            key = row.sales_order_item
+            reserved_map[key] = max(0, flt(reserved_map.get(key)) - flt(row.loss_qty))
 
     # Compatibility with older custom Work Orders that do not
     # contain the Finished Goods child rows.
@@ -2209,6 +2463,27 @@ def _get_actual_fg_produced_qty(work_order, fg_row):
     )[0][0])
 
 
+def get_actual_fg_process_loss_qty(work_order, fg_row):
+    """Read native submitted loss for one FG; never apportion the scalar loss."""
+    if not frappe.db.has_column("Stock Entry Detail", "custom_work_order_finished_good"):
+        return 0.0
+
+    return flt(frappe.db.sql(
+        """
+        SELECT COALESCE(SUM(se.process_loss_qty), 0)
+        FROM `tabStock Entry` se
+        WHERE se.work_order = %s AND se.purpose = 'Manufacture'
+            AND se.docstatus = 1 AND se.process_loss_qty > 0
+            AND EXISTS (
+                SELECT 1 FROM `tabStock Entry Detail` sed
+                WHERE sed.parent = se.name AND sed.is_finished_item = 1
+                    AND sed.custom_work_order_finished_good = %s
+            )
+        """,
+        (work_order, fg_row.name),
+    )[0][0])
+
+
 @frappe.whitelist()
 def get_combined_finished_goods_progress(work_order):
     """Return actual and pending quantities for every Work Order FG."""
@@ -2231,9 +2506,10 @@ def get_combined_finished_goods_progress(work_order):
             fg
         )
 
+        loss_qty = get_actual_fg_process_loss_qty(wo.name, fg)
         pending = max(
             0,
-            flt(fg.quantity) - actual_produced
+            flt(fg.quantity) - actual_produced - loss_qty
         )
 
         if pending <= 0:
@@ -2248,6 +2524,7 @@ def get_combined_finished_goods_progress(work_order):
             "model_number": fg.model_number,
             "planned_qty": flt(fg.quantity),
             "produced_qty": actual_produced,
+            "process_loss_qty": loss_qty,
             "pending_qty": pending,
             "stock_uom": item.stock_uom,
             "target_warehouse": fg.target_warehouse,
@@ -2258,7 +2535,11 @@ def get_combined_finished_goods_progress(work_order):
 
     return {
         "work_order": wo.name,
-        "finished_goods": result
+        "finished_goods": result,
+        "has_configured_process_loss": bool(
+            flt(frappe.db.get_value("BOM", wo.bom_no, "process_loss_percentage"))
+            or any(flt(op.process_loss_qty) for op in wo.get("operations"))
+        ),
     }
 
 
@@ -2317,9 +2598,10 @@ def make_combined_manufacture_stock_entry(work_order, production_data):
             fg
         )
 
+        loss_qty = get_actual_fg_process_loss_qty(wo.name, fg)
         pending = max(
             0,
-            flt(fg.quantity) - actual_produced
+            flt(fg.quantity) - actual_produced - loss_qty
         )
 
         if qty > pending:
